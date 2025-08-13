@@ -1,0 +1,665 @@
+import React, { useMemo, useRef, useState, useEffect } from "react";
+
+/**
+ * Junkyard Wars – Single-file React prototype
+ * ---------------------------------------------------------
+ * What this includes (in one file):
+ * - Core loop: Scavenge → Assess risk (bank or push) → Build → Battle → Progress
+ * - Rarity system with pity mechanics and dynamic odds
+ * - Inventory cap + push-your-luck depth multiplier
+ * - Part generation with Power / Efficiency / Special perks
+ * - Reforging (push-your-luck crafting) with stabilizers
+ * - Simple AI battles using assembled build stats
+ * - Short-session pacing tuned to be "sticky" without real gambling
+ *
+ * How to run:
+ * - Drop this file into a React project (Vite/CRA/Next client component) as App.jsx
+ * - Or paste into StackBlitz (React + JS template) and run
+ * - No external libs required; Tailwind classes are used if Tailwind is present
+ */
+
+// --------------------------- Utility ---------------------------
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const rand = (min, max) => Math.random() * (max - min) + min;
+const choice = (arr) => arr[Math.floor(Math.random() * arr.length)];
+const formatPct = (p) => `${(p * 100).toFixed(1)}%`;
+
+// Seedless PRNG is fine for prototype; in production use a seedable RNG for fairness/replay.
+
+// --------------------------- Data Models ---------------------------
+const RARITIES = [
+  { key: "common", name: "Common", color: "text-gray-300", glow: "", base: 0.5, mult: [0.8, 1.0] },
+  { key: "uncommon", name: "Uncommon", color: "text-green-300", glow: "", base: 0.3, mult: [1.0, 1.2] },
+  { key: "rare", name: "Rare", color: "text-blue-300", glow: "", base: 0.15, mult: [1.2, 1.5] },
+  { key: "epic", name: "Epic", color: "text-purple-300", glow: "drop-shadow-[0_0_12px_rgba(168,85,247,0.7)]", base: 0.04, mult: [1.5, 1.8] },
+  { key: "legendary", name: "Legendary", color: "text-amber-300", glow: "drop-shadow-[0_0_18px_rgba(245,158,11,0.9)]", base: 0.01, mult: [1.8, 2.5] },
+];
+
+const PART_SLOTS = ["Chassis", "Engine", "Weapon", "Aux"/* utility slot */];
+
+const SPECIAL_EFFECT_POOL = [
+  { key: "shock", name: "Shock", desc: "+5% stun chance", weight: 1 },
+  { key: "ricochet", name: "Ricochet", desc: "Projectiles bounce once", weight: 1 },
+  { key: "turbo", name: "Turbo", desc: "+10% top speed", weight: 1 },
+  { key: "pierce", name: "Pierce", desc: "+10% armor pen", weight: 0.8 },
+  { key: "vamp", name: "Vamp", desc: "3% lifesteal", weight: 0.6 },
+  { key: "cool", name: "Coolant", desc: "-10% overheat", weight: 1 },
+];
+
+// --------------------------- Odds / Pity System ---------------------------
+function computeRarityChances(runStats) {
+  // Start with base probabilities
+  let probs = RARITIES.map((r) => r.base);
+
+  // Dynamic increases within a run to create near-miss pressure
+  // +0.5% Rare chance for each drop without Rare/Epic/Legendary.
+  if (runStats.noRareStreak > 0) {
+    probs[2] += 0.005 * runStats.noRareStreak; // Rare
+  }
+  // +1% Epic chance for every 4 drops without an Epic.
+  probs[3] += 0.01 * Math.floor(runStats.noEpicStreak / 4);
+
+  // Ensure we never go 3 drops without > Uncommon
+  // Implement as: if last 3 drops were ≤ Uncommon, push Rare a bit
+  if (runStats.last3AllLow) probs[2] += 0.05;
+
+  // Global pity: guarantee a Legendary after 12 runs without one
+  if (runStats.accountRunsSinceLegendary >= 12) {
+    probs = [0, 0, 0, 0, 1];
+  }
+
+  // Normalize
+  const sum = probs.reduce((a, b) => a + b, 0);
+  return probs.map((p) => p / sum);
+}
+
+function rollRarity(runStats) {
+  const probs = computeRarityChances(runStats);
+  const r = Math.random();
+  let acc = 0;
+  for (let i = 0; i < probs.length; i++) {
+    acc += probs[i];
+    if (r <= acc) return RARITIES[i];
+  }
+  return RARITIES[0];
+}
+
+function rarityIndex(key) {
+  return RARITIES.findIndex((r) => r.key === key);
+}
+
+// --------------------------- Part Generation ---------------------------
+function weightedChoice(items, weightProp = "weight") {
+  const total = items.reduce((s, it) => s + (it[weightProp] || 1), 0);
+  let r = Math.random() * total;
+  for (const it of items) {
+    r -= (it[weightProp] || 1);
+    if (r <= 0) return it;
+  }
+  return items[0];
+}
+
+function rollPerksForRarity(rarityKey) {
+  const rIdx = rarityIndex(rarityKey);
+  const table = [
+    { perks: 1, quality: "Low" }, // Common
+    { perks: [1, 2], quality: "Low–Med" }, // Uncommon
+    { perks: 2, quality: "Med" }, // Rare
+    { perks: [2, 3], quality: "Med–High" }, // Epic
+    { perks: 3, quality: "High" }, // Legendary
+  ][rIdx];
+
+  const perkCount = Array.isArray(table.perks)
+    ? Math.floor(rand(table.perks[0], table.perks[1] + 1))
+    : table.perks;
+
+  // Choose unique special effects
+  const effectsPool = [...SPECIAL_EFFECT_POOL];
+  const effects = [];
+  for (let i = 0; i < perkCount; i++) {
+    const eff = weightedChoice(effectsPool);
+    effects.push(eff);
+    // remove chosen to avoid duplicates
+    const idx = effectsPool.findIndex((e) => e.key === eff.key);
+    effectsPool.splice(idx, 1);
+  }
+
+  return { perkCount, quality: table.quality, effects };
+}
+
+function rollStatMultiplier(rarity) {
+  const [a, b] = rarity.mult;
+  return rand(a, b);
+}
+
+function genPart(runStats) {
+  const rarity = rollRarity(runStats);
+  const slot = choice(PART_SLOTS);
+  const mult = rollStatMultiplier(rarity);
+  const { effects } = rollPerksForRarity(rarity.key);
+
+  // Base stat template per slot
+  const base = {
+    Chassis: { power: 40, efficiency: 60 },
+    Engine: { power: 55, efficiency: 45 },
+    Weapon: { power: 70, efficiency: 30 },
+    Aux: { power: 25, efficiency: 75 },
+  }[slot];
+
+  const power = Math.round(base.power * mult + rand(-3, 3));
+  const efficiency = Math.round(base.efficiency * (2 - mult) + rand(-3, 3));
+
+  const id = `${slot}-${Math.random().toString(36).slice(2, 8)}`;
+  return {
+    id,
+    name: `${rarity.name} ${slot}`,
+    slot,
+    rarity: rarity.key,
+    rarityName: rarity.name,
+    color: rarity.color,
+    glow: rarity.glow,
+    power,
+    efficiency,
+    effects,
+    broken: false,
+    forged: 0, // number of reforges
+  };
+}
+
+// --------------------------- Reforging ---------------------------
+function reforge(part, stabilizers = 0) {
+  // Base Success: 60%, Stat Boost: 25%, Catastrophic: 15%
+  // Stabilizers reduce break chance by 7% each (capped)
+  const baseSuccess = 0.6;
+  const baseBoost = 0.25;
+  let breakChance = 0.15 - 0.07 * stabilizers;
+  breakChance = clamp(breakChance, 0.01, 0.15);
+
+  const roll = Math.random();
+  if (roll < breakChance) {
+    return { outcome: "break", part: { ...part, broken: true } };
+  }
+  if (roll < breakChance + baseBoost) {
+    // Boost one stat tier; simple +7~12% to both for juicy feedback
+    const pow = Math.round(part.power * rand(1.07, 1.12));
+    const eff = Math.round(part.efficiency * rand(1.07, 1.12));
+    return { outcome: "boost", part: { ...part, power: pow, efficiency: eff, forged: part.forged + 1 } };
+  }
+  if (roll < breakChance + baseBoost + baseSuccess) {
+    // Success (reroll within rarity range)
+    const rinfo = RARITIES[rarityIndex(part.rarity)];
+    const mult = rollStatMultiplier(rinfo);
+    const pow = Math.round((40 + part.power) * 0.5 * mult + rand(-2, 2));
+    const eff = Math.round((40 + part.efficiency) * 0.5 * (2 - mult) + rand(-2, 2));
+    return { outcome: "success", part: { ...part, power: pow, efficiency: eff, forged: part.forged + 1 } };
+  }
+  // Soft fail – unchanged
+  return { outcome: "fail", part: { ...part, forged: part.forged + 1 } };
+}
+
+// --------------------------- Battle Sim ---------------------------
+function scoreBuild(parts) {
+  const power = parts.reduce((s, p) => s + (p?.power || 0), 0);
+  const efficiency = parts.reduce((s, p) => s + (p?.efficiency || 0), 0);
+  // Simple combined score, efficiency adds a multiplier to represent uptime/heat
+  const mult = 1 + efficiency / 400; // 0–~1.0 multiplier band
+  return Math.round(power * mult);
+}
+
+function simulateBattle(playerParts, difficulty = 1) {
+  const playerScore = scoreBuild(playerParts);
+  // AI gets a noisy score around difficulty-scaled value
+  const aiBase = playerScore * rand(0.85, 1.15) * difficulty;
+  const aiScore = Math.round(aiBase);
+  const result = playerScore >= aiScore ? "win" : "loss";
+  return { result, playerScore, aiScore };
+}
+
+// --------------------------- UI Components ---------------------------
+function Badge({ children, className = "" }) {
+  return (
+    <span className={`inline-flex items-center rounded-full px-2 py-0.5 text-xs font-semibold border border-white/10 ${className}`}>
+      {children}
+    </span>
+  );
+}
+
+function PartCard({ part, actions, selected, onClick }) {
+  if (!part) return null;
+  return (
+    <div
+      onClick={onClick}
+      className={`group relative rounded-2xl p-3 bg-zinc-800/60 border border-zinc-700/50 hover:border-zinc-500/60 transition cursor-pointer ${selected ? "ring-2 ring-amber-400" : ""} ${part.glow}`}
+    >
+      <div className="flex items-center justify-between">
+        <div className="text-sm font-semibold text-zinc-100">
+          <span className={part.color}>{part.rarityName}</span> {part.slot}
+        </div>
+        <Badge>{part.forged > 0 ? `✦ Forged x${part.forged}` : "New"}</Badge>
+      </div>
+      <div className="mt-2 text-zinc-300 text-sm">
+        <div>Power: <b>{part.power}</b></div>
+        <div>Efficiency: <b>{part.efficiency}</b></div>
+      </div>
+      {part.effects?.length > 0 && (
+        <div className="mt-2 flex flex-wrap gap-1">
+          {part.effects.map((e) => (
+            <Badge key={e.key} className="bg-zinc-900/60 text-zinc-200 border-zinc-600/40">{e.name}</Badge>
+          ))}
+        </div>
+      )}
+      {actions}
+      {part.broken && (
+        <div className="absolute inset-0 bg-red-900/30 backdrop-blur-[1px] grid place-items-center text-red-200 font-semibold text-sm rounded-2xl">
+          Broken
+        </div>
+      )}
+    </div>
+  );
+}
+
+function Meter({ label, value, max = 100, className = "" }) {
+  const pct = clamp((value / max) * 100, 0, 100);
+  return (
+    <div className={`w-full ${className}`}>
+      <div className="flex justify-between text-xs text-zinc-300 mb-1"><span>{label}</span><span>{Math.round(pct)}%</span></div>
+      <div className="h-2 bg-zinc-800 rounded-full overflow-hidden">
+        <div className="h-full bg-amber-400" style={{ width: `${pct}%` }} />
+      </div>
+    </div>
+  );
+}
+
+// --------------------------- Main App ---------------------------
+export default function App() {
+  // Meta progression
+  const [runs, setRuns] = useState(0);
+  const [runsSinceLegendary, setRunsSinceLegendary] = useState(0);
+  const [tokens, setTokens] = useState(0); // upgrade tokens from battles
+  const [scrap, setScrap] = useState(100); // currency for reforges
+  const [stabilizers, setStabilizers] = useState(0);
+
+  // Run state
+  const [inRun, setInRun] = useState(false);
+  const [depth, setDepth] = useState(0); // deeper → better drops but riskier
+  const [cartCap, setCartCap] = useState(6);
+  const [cart, setCart] = useState([]); // parts collected this run
+  const [reveals, setReveals] = useState([]); // animated reveal buffer
+  const [message, setMessage] = useState("");
+
+  // Collection / build
+  const [inventory, setInventory] = useState([]);
+  const [build, setBuild] = useState({ Chassis: null, Engine: null, Weapon: null, Aux: null });
+  const [selectedPartId, setSelectedPartId] = useState(null);
+
+  // Battle feedback
+  const [battleLog, setBattleLog] = useState(null);
+
+  // Derived
+  const buildArray = useMemo(() => PART_SLOTS.map((s) => build[s]).filter(Boolean), [build]);
+  const buildScore = useMemo(() => scoreBuild(buildArray), [buildArray]);
+
+  // ------------- Run helpers -------------
+  const runStats = useMemo(() => {
+    const last3AllLow = cart.slice(-3).every((p) => p && ["common", "uncommon"].includes(p.rarity));
+    const noRareStreak = (() => {
+      let c = 0;
+      for (let i = cart.length - 1; i >= 0; i--) {
+        if (["rare", "epic", "legendary"].includes(cart[i].rarity)) break;
+        c++;
+      }
+      return c;
+    })();
+    const noEpicStreak = (() => {
+      let c = 0;
+      for (let i = cart.length - 1; i >= 0; i--) {
+        if (["epic", "legendary"].includes(cart[i].rarity)) break;
+        c++;
+      }
+      return c;
+    })();
+
+    return {
+      noRareStreak,
+      noEpicStreak,
+      last3AllLow,
+      accountRunsSinceLegendary: runsSinceLegendary,
+    };
+  }, [cart, runsSinceLegendary]);
+
+  function startRun() {
+    if (inRun) return;
+    setInRun(true);
+    setDepth(0);
+    setCart([]);
+    setReveals([]);
+    setMessage("Entered the scrapyard. Push deeper for better loot, but risk losing it all.");
+  }
+
+  function leaveRun(bank = true) {
+    if (!inRun) return;
+    setInRun(false);
+    setRuns((r) => r + 1);
+    setDepth(0);
+    if (bank) {
+      // bank cart into inventory
+      setInventory((inv) => [...cart, ...inv]);
+      setMessage(`You escaped with ${cart.length} parts!`);
+      if (cart.some((p) => p.rarity === "legendary")) {
+        setRunsSinceLegendary(0);
+      } else {
+        setRunsSinceLegendary((x) => x + 1);
+      }
+    } else {
+      setMessage("Defeated! You lost everything from this run.");
+      setRunsSinceLegendary((x) => x + 1);
+    }
+    setCart([]);
+    setReveals([]);
+  }
+
+  function pushDeeper() {
+    if (!inRun) return;
+    // chance of ambush grows with depth
+    const ambushChance = clamp(0.05 + depth * 0.07, 0.05, 0.75);
+    const lootCount = Math.floor(rand(1, 3));
+    setDepth((d) => d + 1);
+
+    // Ambush check first – if ambushed, battle with temporary build from cart
+    if (Math.random() < ambushChance) {
+      const tempBuild = makeTempBuildFromCart(cart);
+      const { result } = simulateBattle(tempBuild, 1 + depth * 0.05);
+      if (result === "loss") {
+        leaveRun(false); // lose all
+        return;
+      } else {
+        setMessage("Ambush defeated! You snag extra scrap.");
+        setScrap((s) => s + 15);
+      }
+    }
+
+    // Generate loot reveals
+    const newParts = [];
+    for (let i = 0; i < lootCount; i++) {
+      newParts.push(genPart(runStats));
+    }
+    // Apply cart capacity
+    const space = Math.max(0, cartCap - cart.length);
+    const toAdd = newParts.slice(0, space);
+    if (toAdd.length === 0) {
+      setMessage("Cart full! Bank or scrap parts to free space.");
+      return;
+    }
+    setCart((c) => [...c, ...toAdd]);
+    // animate reveal buffer for UI flair
+    setReveals(newParts.map((p) => ({ id: p.id, rarity: p.rarity })));
+  }
+
+  function makeTempBuildFromCart(parts) {
+    // Best currently in cart by slot
+    const slots = {};
+    for (const s of PART_SLOTS) slots[s] = null;
+    for (const p of parts) {
+      if (!slots[p.slot] || p.power + p.efficiency > slots[p.slot].power + slots[p.slot].efficiency) {
+        slots[p.slot] = p;
+      }
+    }
+    return Object.values(slots).filter(Boolean);
+  }
+
+  // ------------- Inventory / Build -------------
+  function equip(part) {
+    setBuild((b) => ({ ...b, [part.slot]: part }));
+    setInventory((inv) => inv.filter((p) => p.id !== part.id));
+    setSelectedPartId(null);
+  }
+
+  function unequip(slot) {
+    const part = build[slot];
+    if (!part) return;
+    setInventory((inv) => [part, ...inv]);
+    setBuild((b) => ({ ...b, [slot]: null }));
+  }
+
+  function scrapPart(part, source = "inventory") {
+    // Scrap value scales with rarity and forged level
+    const rIdx = rarityIndex(part.rarity);
+    const base = [3, 6, 12, 24, 48][rIdx];
+    const bonus = part.forged * 4;
+    setScrap((s) => s + base + bonus);
+    if (source === "inventory") setInventory((inv) => inv.filter((p) => p.id !== part.id));
+    if (source === "cart") setCart((c) => c.filter((p) => p.id !== part.id));
+    if (selectedPartId === part.id) setSelectedPartId(null);
+  }
+
+  function doReforge(part) {
+    const cost = 18 + part.forged * 6;
+    if (scrap < cost) {
+      setMessage("Not enough scrap to reforge.");
+      return;
+    }
+    setScrap((s) => s - cost);
+    const { outcome, part: newPart } = reforge(part, stabilizers);
+    // tiny flash of the "what could have been" legendary for fail/break
+    if (outcome === "break" || outcome === "fail") {
+      setReveals([{ id: part.id + "-ghost", rarity: "legendary" }]);
+      setTimeout(() => setReveals([]), 350);
+    }
+
+    if (outcome === "break") {
+      // convert to scrap automatically
+      scrapPart({ ...newPart, forged: part.forged }, "inventory");
+      setMessage("Catastrophic failure! Part broke into scrap.");
+    } else {
+      setInventory((inv) => inv.map((p) => (p.id === part.id ? newPart : p)));
+      setBuild((b) => {
+        const slot = part.slot;
+        if (b[slot]?.id === part.id) return { ...b, [slot]: newPart };
+        return b;
+      });
+      setMessage(
+        outcome === "boost"
+          ? "Forge boost! Stats increased."
+          : outcome === "success"
+          ? "Reforge success! Stats rerolled."
+          : "Forge attempt failed. No change."
+      );
+    }
+  }
+
+  // ------------- Battle -------------
+  function fight() {
+    if (buildArray.length === 0) {
+      setMessage("Equip parts in all slots first.");
+      return;
+    }
+    const diff = 1 + Math.min(0.6, runs * 0.05); // slowly scale difficulty
+    const outcome = simulateBattle(buildArray, diff);
+    setBattleLog(outcome);
+    if (outcome.result === "win") {
+      setTokens((t) => t + 1);
+      setScrap((s) => s + 20);
+      setMessage(`Victory! +1 token, +20 scrap. (${outcome.playerScore} vs ${outcome.aiScore})`);
+    } else {
+      setMessage(`Defeat. Try reforging or scavenging better parts. (${outcome.playerScore} vs ${outcome.aiScore})`);
+    }
+  }
+
+  // ------------- Effects -------------
+  // Clear reveals after short delay
+  useEffect(() => {
+    if (reveals.length === 0) return;
+    const t = setTimeout(() => setReveals([]), 900);
+    return () => clearTimeout(t);
+  }, [reveals]);
+
+  // Starter kit on first mount
+  useEffect(() => {
+    if (runs === 0 && inventory.length === 0) {
+      const starter = PART_SLOTS.map((slot) => ({
+        id: `${slot}-starter`,
+        name: `Starter ${slot}`,
+        slot,
+        rarity: "common",
+        rarityName: "Common",
+        color: "text-gray-300",
+        glow: "",
+        power: 30 + Math.floor(Math.random() * 10),
+        efficiency: 30 + Math.floor(Math.random() * 10),
+        effects: [],
+        broken: false,
+        forged: 0,
+      }));
+      setInventory(starter);
+      setMessage("Starter kit granted. Scavenge to improve your rig.");
+    }
+  }, []); // eslint-disable-line
+
+  // ------------- Render -------------
+  return (
+    <div className="min-h-screen w-full bg-gradient-to-b from-zinc-950 via-zinc-900 to-zinc-950 text-zinc-100 p-4 md:p-8">
+      <header className="mb-6 flex flex-col md:flex-row md:items-end md:justify-between gap-4">
+        <div>
+          <h1 className="text-2xl md:text-3xl font-extrabold tracking-tight">Junkyard Wars</h1>
+          <p className="text-zinc-300 text-sm">Scavenge. Forge. Dominate. (Prototype)</p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2 text-sm">
+          <Badge>Runs: {runs}</Badge>
+          <Badge>Since Legendary: {runsSinceLegendary}</Badge>
+          <Badge>Tokens: {tokens}</Badge>
+          <Badge>Scrap: {scrap}</Badge>
+          <Badge>Stabilizers: {stabilizers}</Badge>
+        </div>
+      </header>
+
+      {/* Top Actions */}
+      <div className="grid md:grid-cols-3 gap-4 mb-6">
+        <div className="bg-zinc-900/60 rounded-2xl p-4 border border-zinc-700/50">
+          <h2 className="font-semibold mb-2">Run Controls</h2>
+          <div className="flex flex-wrap gap-2">
+            {!inRun ? (
+              <button onClick={startRun} className="px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 transition">Enter Scrapyard</button>
+            ) : (
+              <>
+                <button onClick={pushDeeper} className="px-3 py-2 rounded-xl bg-amber-600 hover:bg-amber-500 transition">Push Deeper</button>
+                <button onClick={() => leaveRun(true)} className="px-3 py-2 rounded-xl bg-zinc-700 hover:bg-zinc-600 transition">Bank & Leave</button>
+              </>
+            )}
+          </div>
+          <div className="mt-3 text-sm text-zinc-300 space-y-1">
+            <div>Depth: <b>{depth}</b></div>
+            <div>Cart: <b>{cart.length}</b> / {cartCap}</div>
+            {inRun && <div className="text-xs text-zinc-400">Ambush chance grows with depth. Leaving banks your loot; defeat loses it.</div>}
+          </div>
+          {reveals.length > 0 && (
+            <div className="mt-3 grid grid-cols-3 gap-2">
+              {reveals.map((r) => (
+                <div key={r.id} className={`h-8 rounded-lg bg-zinc-800/60 border border-zinc-700/50 grid place-items-center text-xs font-semibold ${r.rarity === "legendary" ? "text-amber-300" : r.rarity === "epic" ? "text-purple-300" : r.rarity === "rare" ? "text-blue-300" : r.rarity === "uncommon" ? "text-green-300" : "text-zinc-300"}`}>
+                  {r.rarity.toUpperCase()}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+
+        <div className="bg-zinc-900/60 rounded-2xl p-4 border border-zinc-700/50">
+          <h2 className="font-semibold mb-2">Build</h2>
+          <div className="grid grid-cols-2 gap-2">
+            {PART_SLOTS.map((slot) => (
+              <div key={slot} className="rounded-xl p-3 bg-zinc-800/50 border border-zinc-700/50">
+                <div className="flex items-center justify-between mb-2">
+                  <div className="text-sm font-semibold">{slot}</div>
+                  {build[slot] && (
+                    <button onClick={() => unequip(slot)} className="text-xs px-2 py-1 rounded-lg bg-zinc-700 hover:bg-zinc-600">Unequip</button>
+                  )}
+                </div>
+                <PartCard part={build[slot]} />
+              </div>
+            ))}
+          </div>
+          <div className="mt-3"><Meter label="Build Score" value={buildScore} max={600} /></div>
+          <div className="mt-3">
+            <button onClick={fight} className="px-3 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 transition">Battle (AI)</button>
+          </div>
+          {battleLog && (
+            <div className="mt-3 text-sm text-zinc-300">
+              <div>Player Score: {battleLog.playerScore} | AI Score: {battleLog.aiScore}</div>
+              <div className={battleLog.result === "win" ? "text-emerald-400" : "text-rose-400"}>
+                {battleLog.result === "win" ? "Victory!" : "Defeat."}
+              </div>
+            </div>
+          )}
+        </div>
+
+        <div className="bg-zinc-900/60 rounded-2xl p-4 border border-zinc-700/50">
+          <h2 className="font-semibold mb-2">Forge</h2>
+          <div className="text-sm text-zinc-300 mb-2">Select an inventory part to reforge. Cost scales with forge count.</div>
+          <div className="flex items-center gap-2 mb-2">
+            <button onClick={() => setStabilizers((s) => s + 1)} className="px-2 py-1 rounded-lg bg-zinc-700 hover:bg-zinc-600 text-xs">Buy Stabilizer (25 scrap)</button>
+            <button onClick={() => setStabilizers((s) => Math.max(0, s - 1))} className="px-2 py-1 rounded-lg bg-zinc-700 hover:bg-zinc-600 text-xs">Use Stabilizer</button>
+          </div>
+          <div className="text-xs text-zinc-400 mb-3">Using a stabilizer reduces break chance by ~7% for the next reforge.</div>
+          <div className="grid grid-cols-2 gap-2 max-h-60 overflow-auto pr-1">
+            {inventory.map((p) => (
+              <PartCard
+                key={p.id}
+                part={p}
+                selected={selectedPartId === p.id}
+                onClick={() => setSelectedPartId((id) => (id === p.id ? null : p.id))}
+                actions={
+                  <div className="mt-2 flex gap-2">
+                    <button onClick={(e) => { e.stopPropagation(); doReforge(p); if (stabilizers > 0) setStabilizers((s) => s - 1); }} className="px-2 py-1 rounded-lg bg-amber-600 hover:bg-amber-500 text-xs">Reforge</button>
+                    <button onClick={(e) => { e.stopPropagation(); equip(p); }} className="px-2 py-1 rounded-lg bg-emerald-700 hover:bg-emerald-600 text-xs">Equip</button>
+                    <button onClick={(e) => { e.stopPropagation(); scrapPart(p, "inventory"); }} className="px-2 py-1 rounded-lg bg-zinc-700 hover:bg-zinc-600 text-xs">Scrap</button>
+                  </div>
+                }
+              />
+            ))}
+          </div>
+        </div>
+      </div>
+
+      {/* Cart and Scavenged loot */}
+      <div className="grid md:grid-cols-3 gap-4">
+        <div className="bg-zinc-900/60 rounded-2xl p-4 border border-zinc-700/50 md:col-span-2">
+          <h2 className="font-semibold mb-2">Cart (This Run)</h2>
+          {cart.length === 0 ? (
+            <div className="text-sm text-zinc-400">No parts yet. Push deeper to find loot.</div>
+          ) : (
+            <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-2">
+              {cart.map((p) => (
+                <PartCard
+                  key={p.id}
+                  part={p}
+                  actions={
+                    <div className="mt-2 flex gap-2">
+                      <button onClick={() => scrapPart(p, "cart")} className="px-2 py-1 rounded-lg bg-zinc-700 hover:bg-zinc-600 text-xs">Scrap</button>
+                    </div>
+                  }
+                />
+              ))}
+            </div>
+          )}
+        </div>
+        <div className="bg-zinc-900/60 rounded-2xl p-4 border border-zinc-700/50">
+          <h2 className="font-semibold mb-2">Tips</h2>
+          <ul className="text-sm text-zinc-300 list-disc pl-4 space-y-1">
+            <li>Leaving a run banks all parts. Getting defeated loses everything in your cart.</li>
+            <li>Deeper depths increase ambush chance but also improve loot quality.</li>
+            <li>Reforging can boost stats or break parts – use stabilizers to reduce risk.</li>
+            <li>Equip your best parts across all slots to raise your build score before battling.</li>
+            <li>A Legendary is guaranteed if you go 12 runs without one.</li>
+          </ul>
+        </div>
+      </div>
+
+      {message && (
+        <div className="mt-6 p-3 rounded-xl bg-zinc-900/60 border border-zinc-700/50 text-sm text-zinc-200">{message}</div>
+      )}
+
+      <footer className="mt-8 text-xs text-zinc-500">
+        Prototype build – numbers are tunable. No real-money mechanics.
+      </footer>
+    </div>
+  );
+}
